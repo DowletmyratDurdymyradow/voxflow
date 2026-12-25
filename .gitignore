@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+electron/node_modules/
+
+# Build & Release artifacts
+build/
+dist/
+release/
+coverage/
+electron/dist/
+electron/app-dist/
+electron/backend/
+windows-app/*.exe
+
+# Environment & Local profiles (never commit API keys or user browser profiles)
+.env
+.env.*
+!.env.example
+EdgeProfile/
+
+# IDE / Tooling / OS
+.aistudio/
+.antigravity/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

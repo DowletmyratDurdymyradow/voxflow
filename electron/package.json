@@ -1,0 +1,42 @@
+{
+  "name": "voxflow-windows-desktop",
+  "version": "1.0.0",
+  "description": "VoxFlow — настольное приложение для Windows (голос-в-текст и озвучка с глобальным Ctrl + Win)",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis portable"
+  },
+  "build": {
+    "appId": "app.voxflow.windows",
+    "productName": "VoxFlow",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "icon.png",
+      "icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "backend",
+        "to": "backend"
+      },
+      {
+        "from": "app-dist",
+        "to": "app-dist"
+      }
+    ],
+    "win": {
+      "icon": "icon.ico",
+      "signAndEditExecutable": false,
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

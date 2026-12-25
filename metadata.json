@@ -1,0 +1,1 @@
+{"name":"VoxFlow — Онлайн голос в текст","description":"Быстрая онлайн-диктовка в стиле Wispr Flow с горячими клавишами (Ctrl + K), мгновенным стримингом речи и умным форматированием текста без локальных моделей.","requestFramePermissions":["microphone"],"majorCapabilities":["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]}
