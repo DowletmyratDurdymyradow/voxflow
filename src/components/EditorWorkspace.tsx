@@ -39,6 +39,7 @@ interface EditorWorkspaceProps {
   onRunDemo: (rawText: string, durationMs: number) => void;
   onPolishCurrentText: () => void;
   onUploadAudio: (file: File) => void;
+  geminiEnabled: boolean;
   onSendToTts: () => void;
   shortcut: ShortcutConfig;
   lastSavedToast: string | null;
@@ -47,7 +48,7 @@ interface EditorWorkspaceProps {
 const STYLES: FlowStyle[] = ['clean', 'chat', 'email', 'list', 'raw'];
 const ENGINES: { id: DictationEngine; label: string }[] = [
   { id: 'hybrid', label: 'Гибрид: Стрим + AI' },
-  { id: 'instant', label: 'Быстрый стрим' },
+  { id: 'instant', label: 'Быстрый стрим · без ключа' },
   { id: 'cloud', label: 'Облачный аудио' },
 ];
 const LANGUAGES: DictationLanguage[] = [
@@ -73,6 +74,7 @@ export function EditorWorkspace({
   onRunDemo,
   onPolishCurrentText,
   onUploadAudio,
+  geminiEnabled,
   onSendToTts,
   shortcut,
   lastSavedToast,
@@ -93,7 +95,7 @@ export function EditorWorkspace({
 
   const handleOpenEdgeMicWindow = async () => {
     try {
-      await fetch(`${getBridgeBaseUrl()}/mic-settings`);
+      await fetch(`${getBridgeBaseUrl()}/mic-settings`, { method: 'POST' });
     } catch {
       // Fallback if opened directly in browser without desktop host
     }
@@ -108,7 +110,7 @@ export function EditorWorkspace({
       // ignore
     }
     try {
-      await fetch(`${getBridgeBaseUrl()}/new-tab`);
+      await fetch(`${getBridgeBaseUrl()}/new-tab`, { method: 'POST' });
     } catch {
       // ignore
     }
@@ -116,7 +118,7 @@ export function EditorWorkspace({
 
   const handleOpenWindowsMicSettings = async () => {
     try {
-      await fetch(`${getBridgeBaseUrl()}/win-mic-settings`);
+      await fetch(`${getBridgeBaseUrl()}/win-mic-settings`, { method: 'POST' });
     } catch {
       // ignore
     }
@@ -197,14 +199,14 @@ export function EditorWorkspace({
 
         <select
           aria-label="Онлайн-движок речи"
-          value={settings.engine}
+          value={geminiEnabled ? settings.engine : 'instant'}
           onChange={(e) =>
             onUpdateSettings({ engine: e.target.value as DictationEngine })
           }
           className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
         >
           {ENGINES.map((eng) => (
-            <option key={eng.id} value={eng.id}>
+            <option key={eng.id} value={eng.id} disabled={eng.id !== 'instant' && !geminiEnabled}>
               {eng.label}
             </option>
           ))}
@@ -305,23 +307,25 @@ export function EditorWorkspace({
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-45 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Оформить Flow</span>
+              <span>{geminiEnabled && settings.engine !== 'instant' ? 'Оформить в Gemini' : 'Применить словарь'}</span>
             </button>
 
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              disabled={phase !== 'idle'}
+              disabled={phase !== 'idle' || !geminiEnabled || settings.engine === 'instant'}
+              title="Для расшифровки файла включите Gemini и выберите облачный режим"
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-45 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Расшифровать аудио</span>
+              <span>Аудиофайл → Gemini</span>
             </button>
             <input
               ref={fileInputRef}
               type="file"
-              accept="audio/*"
+              accept="audio/wav,audio/mpeg,audio/ogg,audio/flac,audio/mp4,audio/webm,audio/aac,audio/aiff,.m4a"
               aria-label="Загрузить аудиофайл для расшифровки"
+              disabled={!geminiEnabled || settings.engine === 'instant'}
               className="sr-only"
               onChange={(e) => {
                 const file = e.target.files?.[0];

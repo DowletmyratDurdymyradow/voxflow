@@ -16,13 +16,14 @@ interface WorkspaceSidebarProps {
   settings: FlowSettings;
   onUpdateSettings: (patch: Partial<FlowSettings>) => void;
   history: DictationEntry[];
+  geminiEnabled: boolean;
   onOpenWindows: () => void;
 }
 
 const STYLES: FlowStyle[] = ['clean', 'chat', 'email', 'list', 'raw'];
 const ENGINES: { id: DictationEngine; label: string; hint: string }[] = [
-  { id: 'hybrid', label: 'Гибрид: Стрим + AI', hint: 'Живой поток и очистка' },
-  { id: 'instant', label: 'Быстрый стрим', hint: 'Мгновенно в браузере' },
+  { id: 'hybrid', label: 'Гибрид: Стрим + AI', hint: 'Поток Edge, оформление в Gemini' },
+  { id: 'instant', label: 'Быстрый стрим · без ключа', hint: 'Мгновенно в браузере' },
   { id: 'cloud', label: 'Облачный аудио', hint: 'Через серверный поток' },
 ];
 const LANGUAGES: DictationLanguage[] = [
@@ -38,6 +39,7 @@ export function WorkspaceSidebar({
   settings,
   onUpdateSettings,
   history,
+  geminiEnabled,
   onOpenWindows,
 }: WorkspaceSidebarProps) {
   const totalWords = history.reduce((acc, item) => acc + item.words, 0);
@@ -89,20 +91,20 @@ export function WorkspaceSidebar({
           </label>
           <select
             id="sidebar-engine"
-            value={settings.engine}
+            value={geminiEnabled ? settings.engine : 'instant'}
             onChange={(e) =>
               onUpdateSettings({ engine: e.target.value as DictationEngine })
             }
             className="mt-2 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-medium text-slate-800 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           >
             {ENGINES.map((eng) => (
-              <option key={eng.id} value={eng.id}>
+              <option key={eng.id} value={eng.id} disabled={eng.id !== 'instant' && !geminiEnabled}>
                 {eng.label}
               </option>
             ))}
           </select>
           <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-            {ENGINES.find((e) => e.id === settings.engine)?.hint}
+            {geminiEnabled ? ENGINES.find((e) => e.id === settings.engine)?.hint : 'Речь распознаёт Edge. Ключ Gemini не нужен.'}
           </p>
         </div>
 

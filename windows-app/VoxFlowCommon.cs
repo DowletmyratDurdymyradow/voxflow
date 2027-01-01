@@ -7,11 +7,14 @@ using System.Reflection;
 using System.Text;
 using Microsoft.Win32;
 
+[assembly: AssemblyVersion(VoxFlowDesktop.VoxFlowCommon.AppVersion)]
+[assembly: AssemblyFileVersion(VoxFlowDesktop.VoxFlowCommon.AppVersion)]
+
 namespace VoxFlowDesktop
 {
     internal static class VoxFlowCommon
     {
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "1.0.1";
         public const string UninstallRegistrySubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\VoxFlow";
         public const int DefaultServerPort = 3000;
         public const int DefaultBridgePort = 38421;
@@ -86,7 +89,10 @@ namespace VoxFlowDesktop
             {
                 string url = string.Format("http://127.0.0.1:{0}{1}", port, endpoint);
                 var req = (HttpWebRequest)WebRequest.Create(url);
-                req.Method = "GET";
+                req.Method = "POST";
+                req.Headers.Add("X-VoxFlow-Native", "1");
+                req.ContentLength = 0;
+                req.Proxy = null;
                 req.Timeout = timeoutMs;
                 using (var resp = req.GetResponse())
                 {
@@ -97,6 +103,20 @@ namespace VoxFlowDesktop
             {
                 return false;
             }
+        }
+
+        public static bool IsRegisteredInstallation(string dir)
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(UninstallRegistrySubKey))
+            {
+                return key != null && PathsEqual(key.GetValue("InstallLocation") as string, dir);
+            }
+        }
+
+        public static bool HasReparsePoint(string path)
+        {
+            return (File.Exists(path) || Directory.Exists(path)) &&
+                (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
         }
 
         public static void TerminateProcessesInDir(string dirPath)
@@ -126,7 +146,8 @@ namespace VoxFlowDesktop
                     }
                     catch { }
 
-                    if (!string.IsNullOrEmpty(exePath) && IsPathInsideDir(exePath, normDir))
+                    if (PathsEqual(exePath, Path.Combine(normDir, "VoxFlow.exe")) ||
+                        PathsEqual(exePath, Path.Combine(normDir, @"runtime\node.exe")))
                     {
                         proc.Kill();
                         proc.WaitForExit(2000);

@@ -5,7 +5,8 @@ import type {
   FlowStyle,
 } from '../types/flow';
 import {
-  cleanTranscriptBasic,
+  formatLocalDictation,
+  resolveDictationInput,
   getBridgeBaseUrl,
   resolveSpeechRecognitionLang,
 } from '../utils/flowLogic';
@@ -56,6 +57,7 @@ export interface DictationResult {
   formattedText: string;
   durationMs: number;
   usedFallback?: boolean;
+  target?: string;
 }
 
 interface UseDictationEngineOptions {
@@ -64,6 +66,8 @@ interface UseDictationEngineOptions {
   language: DictationLanguage;
   dictionary: string[];
   soundFeedback: boolean;
+  geminiEnabled: boolean;
+  desktopBridgeEnabled: boolean;
   onComplete: (result: DictationResult) => void;
 }
 
@@ -141,7 +145,10 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
   const finalTranscriptRef = useRef<string>('');
   const interimTranscriptRef = useRef<string>('');
   const activeModeRef = useRef<'speech' | 'cloud'>('speech');
-  const cancelledRef = useRef<boolean>(false);
+  const sessionRef = useRef<AbortController | null>(null);
+  const awaitingMicRef = useRef(false);
+  const sessionOptionsRef = useRef(options);
+  const targetRef = useRef<string | undefined>(undefined);
 
   const updatePhase = (next: EnginePhase) => {
     phaseRef.current = next;
@@ -172,18 +179,19 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
     async (
       rawText: string,
       durationMs: number,
+      session: AbortController,
       forceLocalOnly = false,
     ): Promise<DictationResult> => {
-      const { style, language, dictionary } = optionsRef.current;
+      const { style, language, dictionary, geminiEnabled } = sessionOptionsRef.current;
       const trimmed = rawText.trim();
       if (!trimmed) {
         return { rawText: '', formattedText: '', durationMs };
       }
 
-      if (style === 'raw' || forceLocalOnly) {
+      if (style === 'raw' || forceLocalOnly || !geminiEnabled) {
         return {
           rawText: trimmed,
-          formattedText: style === 'raw' ? trimmed : cleanTranscriptBasic(trimmed),
+          formattedText: formatLocalDictation(trimmed, style, dictionary),
           durationMs,
         };
       }
@@ -191,8 +199,8 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
       try {
         const res = await fetch('/api/polish', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(2500),
+          headers: { 'Content-Type': 'application/json', 'X-VoxFlow-Cloud': '1' },
+          signal: AbortSignal.any([session.signal, AbortSignal.timeout(12000)]),
           body: JSON.stringify({
             rawText: trimmed,
             style,
@@ -203,7 +211,7 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         if (!res.ok) {
           return {
             rawText: trimmed,
-            formattedText: cleanTranscriptBasic(trimmed),
+            formattedText: formatLocalDictation(trimmed, style, dictionary),
             durationMs,
             usedFallback: true,
           };
@@ -211,13 +219,13 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         const data = (await res.json()) as { formattedText?: string };
         return {
           rawText: trimmed,
-          formattedText: data.formattedText?.trim() || cleanTranscriptBasic(trimmed),
+          formattedText: data.formattedText?.trim() || formatLocalDictation(trimmed, style, dictionary),
           durationMs,
         };
       } catch {
         return {
           rawText: trimmed,
-          formattedText: cleanTranscriptBasic(trimmed),
+          formattedText: formatLocalDictation(trimmed, style, dictionary),
           durationMs,
           usedFallback: true,
         };
@@ -264,39 +272,47 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
     }
   }, []);
 
-  const finalizeSpeechSession = useCallback(async () => {
+  const finalizeSpeechSession = useCallback(async (recognition: SpeechRecognitionInstance) => {
+    if (recognitionRef.current !== recognition) return;
+    recognitionRef.current = null;
+    recognition.onresult = recognition.onerror = recognition.onend = null;
+    try { recognition.abort(); } catch { /* Already ended */ }
+    const session = sessionRef.current;
     const durationMs = Math.max(500, Date.now() - startTimeRef.current);
-    const combinedRaw = [
-      finalTranscriptRef.current.trim(),
-      interimTranscriptRef.current.trim(),
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .trim();
-
+    const combinedRaw = [finalTranscriptRef.current, interimTranscriptRef.current]
+      .filter(Boolean).join(' ').trim();
     cleanupMedia();
     setInterimText('');
 
-    if (cancelledRef.current || !combinedRaw) {
+    if (!session || session.signal.aborted || !combinedRaw) {
       updatePhase('idle');
       return;
     }
 
     updatePhase('processing');
-    const forceLocalOnly = optionsRef.current.engine === 'instant';
     const result = await polishViaApiOrFallback(
       combinedRaw,
       durationMs,
-      forceLocalOnly,
+      session,
+      sessionOptionsRef.current.engine !== 'hybrid',
     );
+    if (session.signal.aborted) return;
     updatePhase('idle');
     if (result.formattedText) {
-      optionsRef.current.onComplete(result);
+      optionsRef.current.onComplete({ ...result, target: targetRef.current });
     }
   }, [cleanupMedia, polishViaApiOrFallback]);
 
   const startCloudRecorder = useCallback(
     (stream: MediaStream) => {
+      const session = sessionRef.current;
+      if (!session || session.signal.aborted) return;
+      if (typeof MediaRecorder === 'undefined') {
+        cleanupMedia();
+        updatePhase('idle');
+        setError('Этот браузер не поддерживает запись аудио для Gemini.');
+        return;
+      }
       activeModeRef.current = 'cloud';
       audioChunksRef.current = [];
       const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -305,24 +321,40 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
           ? 'audio/webm'
           : 'audio/mp4';
 
-      const recorder = new MediaRecorder(stream, { mimeType });
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, { mimeType });
+      } catch {
+        cleanupMedia();
+        updatePhase('idle');
+        setError('Формат записи этого браузера недоступен для Gemini.');
+        return;
+      }
       mediaRecorderRef.current = recorder;
 
       recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) {
+        if (!session.signal.aborted && recorder === mediaRecorderRef.current && ev.data.size > 0) {
           audioChunksRef.current.push(ev.data);
         }
       };
 
+      const failRecording = () => {
+        if (mediaRecorderRef.current !== recorder) return;
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
+        cleanupMedia();
+        updatePhase('idle');
+        setError('Запись аудио завершилась с ошибкой. Проверьте подключение микрофона.');
+      };
+
+      recorder.onerror = failRecording;
       recorder.onstop = async () => {
+        if (session.signal.aborted || mediaRecorderRef.current !== recorder) return;
+        mediaRecorderRef.current = null;
         const durationMs = Math.max(500, Date.now() - startTimeRef.current);
         cleanupMedia();
-        if (cancelledRef.current) {
-          updatePhase('idle');
-          return;
-        }
-
         const blob = new Blob(audioChunksRef.current, { type: mimeType });
+        audioChunksRef.current = [];
         if (blob.size < 250) {
           updatePhase('idle');
           setError('Запись слишком короткая. Попробуйте говорить чуть дольше.');
@@ -332,10 +364,12 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         updatePhase('processing');
         try {
           const audioBase64 = await blobToBase64(blob);
-          const { style, language, dictionary } = optionsRef.current;
+          if (session.signal.aborted) return;
+          const { style, language, dictionary } = sessionOptionsRef.current;
           const response = await fetch('/api/transcribe', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.any([session.signal, AbortSignal.timeout(60000)]),
+            headers: { 'Content-Type': 'application/json', 'X-VoxFlow-Cloud': '1' },
             body: JSON.stringify({
               audioBase64,
               mimeType: mimeType.split(';')[0],
@@ -352,6 +386,7 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
           if (!response.ok) {
             throw new Error(data.error || 'Ошибка облачной транскрибации.');
           }
+          if (session.signal.aborted) return;
           const formatted = (data.formattedText || data.rawText || '').trim();
           if (!formatted) {
             setError('Речь не распознана. Попробуйте говорить ближе к микрофону.');
@@ -360,36 +395,56 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
               rawText: (data.rawText || formatted).trim(),
               formattedText: formatted,
               durationMs,
+              target: targetRef.current,
             });
           }
         } catch (err) {
+          if (session.signal.aborted) return;
           setError(
             err instanceof Error
               ? err.message
               : 'Не удалось распознать аудио через сервер.',
           );
         } finally {
-          updatePhase('idle');
+          if (!session.signal.aborted) updatePhase('idle');
         }
       };
 
-      recorder.start(250);
+      try {
+        recorder.start(250);
+      } catch {
+        failRecording();
+      }
     },
     [cleanupMedia],
   );
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (target?: string) => {
     if (phaseRef.current !== 'idle') return;
     setError(null);
     setMicBlocked(false);
-    cancelledRef.current = false;
+    const session = new AbortController();
+    sessionRef.current = session;
+    targetRef.current = target;
+    sessionOptionsRef.current = optionsRef.current;
+    const { engine, geminiEnabled, desktopBridgeEnabled } = sessionOptionsRef.current;
+    const isElectron = Boolean(window.voxflowDesktop?.isElectron);
+    const input = resolveDictationInput(engine, isWebSpeechSupported() && !isElectron, geminiEnabled);
+    if (input === 'needs-gemini') {
+      setError('Включите Gemini в настройках VoxFlow и добавьте ключ или выберите «Быстрый стрим».');
+      return;
+    }
+    if (input === 'unsupported') {
+      setError('Распознавание без ключа недоступно в этом окне. Откройте VoxFlow из меню «Пуск» в Microsoft Edge.');
+      return;
+    }
     finalTranscriptRef.current = '';
     interimTranscriptRef.current = '';
     setInterimText('');
     setElapsedMs(0);
 
     const requestDesktopFocusIfBackground = () => {
-      if (!document.hasFocus()) {
+      if (desktopBridgeEnabled && !document.hasFocus()) {
         fetch(`${getBridgeBaseUrl()}/focus`, { method: 'POST' }).catch(() => {});
       }
     };
@@ -402,23 +457,29 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
       return;
     }
 
+    awaitingMicRef.current = true;
+    updatePhase('processing');
     try {
       if (navigator.permissions?.query) {
         const perm = await navigator.permissions.query({
           name: 'microphone' as PermissionName,
         });
         if (perm.state === 'prompt' || perm.state === 'denied') {
-          requestDesktopFocusIfBackground();
+          if (!session.signal.aborted) requestDesktopFocusIfBackground();
         }
       }
     } catch {
       // Permissions API optional
     }
 
+    if (session.signal.aborted) return;
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (err) {
+      if (session.signal.aborted) return;
+      awaitingMicRef.current = false;
+      updatePhase('idle');
       const domErr = err as { name?: string };
       if (domErr?.name === 'NotAllowedError' || domErr?.name === 'PermissionDeniedError') {
         setMicBlocked(true);
@@ -436,6 +497,11 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
       return;
     }
 
+    if (session.signal.aborted) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    awaitingMicRef.current = false;
     streamRef.current = stream;
     startTimeRef.current = Date.now();
     updatePhase('listening');
@@ -448,16 +514,7 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
       setElapsedMs(Date.now() - startTimeRef.current);
     }, 200);
 
-    const isElectron = Boolean(
-      (window as { voxflowDesktop?: { isElectron?: boolean } }).voxflowDesktop?.isElectron,
-    );
-    const speechSupported = isWebSpeechSupported();
-    const useSpeechEngine =
-      speechSupported &&
-      optionsRef.current.engine !== 'cloud' &&
-      !(isElectron && optionsRef.current.engine === 'hybrid');
-
-    if (useSpeechEngine) {
+    if (input === 'speech') {
       activeModeRef.current = 'speech';
       const w = window as WindowWithSpeech;
       const SpeechCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
@@ -467,16 +524,17 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         recognition.continuous = true;
         recognition.interimResults = true;
         recognition.lang = resolveSpeechRecognitionLang(
-          optionsRef.current.language,
+          sessionOptionsRef.current.language,
           navigator.language,
         );
 
         let hadSpeechResult = false;
-        let handedOffToCloud = false;
 
         recognition.onresult = (event: SpeechRecognitionEventLike) => {
           let interim = '';
-          for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (recognitionRef.current !== recognition) return;
+          finalTranscriptRef.current = '';
+          for (let i = 0; i < event.results.length; i++) {
             const segment = event.results[i][0]?.transcript ?? '';
             if (segment.trim()) {
               hadSpeechResult = true;
@@ -484,7 +542,7 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
             if (event.results[i].isFinal) {
               finalTranscriptRef.current = `${finalTranscriptRef.current} ${segment}`.trim();
             } else {
-              interim += segment;
+              interim += ' ' + segment;
             }
           }
           interimTranscriptRef.current = interim.trim();
@@ -495,7 +553,11 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         };
 
         recognition.onerror = (ev: SpeechRecognitionErrorEventLike) => {
-          if (ev.error === 'no-speech' || ev.error === 'aborted') return;
+          if (recognitionRef.current !== recognition || ev.error === 'aborted') return;
+          if (ev.error === 'no-speech') {
+            if (!hadSpeechResult) setError('Речь не распознана. Попробуйте ещё раз.');
+            return;
+          }
 
           const fatalSpeechError =
             ev.error === 'network' ||
@@ -506,11 +568,11 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
           if (
             fatalSpeechError &&
             !hadSpeechResult &&
-            optionsRef.current.engine === 'hybrid' &&
-            !cancelledRef.current &&
+            engine === 'hybrid' && geminiEnabled &&
+            !session.signal.aborted &&
             phaseRef.current === 'listening'
           ) {
-            handedOffToCloud = true;
+            recognition.onresult = null;
             recognition.onend = null;
             recognition.onerror = null;
             recognitionRef.current = null;
@@ -540,85 +602,83 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         };
 
         recognition.onend = () => {
-          if (handedOffToCloud) return;
-          if (phaseRef.current === 'listening' && !cancelledRef.current) {
-            finalizeSpeechSession();
+          if (recognitionRef.current !== recognition) return;
+          if (!hadSpeechResult) {
+            setError((previous) => previous || 'Речь не распознана. Попробуйте ещё раз.');
           }
+          void finalizeSpeechSession(recognition);
         };
 
         try {
           recognition.start();
           return;
         } catch {
-          // Fall through to cloud MediaRecorder if SpeechRecognition fails to start
+          recognitionRef.current = null;
+          if (engine !== 'hybrid' || !geminiEnabled) {
+            cleanupMedia();
+            updatePhase('idle');
+            setError('Не удалось запустить распознавание Edge. Проверьте микрофон и подключение к сети.');
+            return;
+          }
         }
       }
     }
 
     startCloudRecorder(stream);
-  }, [finalizeSpeechSession, startCloudRecorder, startVisualizer]);
-
-  const stop = useCallback(() => {
-    if (phaseRef.current !== 'listening') return;
-    if (optionsRef.current.soundFeedback) {
-      playFeedbackTone('stop');
-    }
-
-    if (activeModeRef.current === 'speech' && recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        finalizeSpeechSession();
-      }
-      // Safety timeout in case onend doesn't fire promptly
-      window.setTimeout(() => {
-        if (phaseRef.current === 'listening') {
-          finalizeSpeechSession();
-        }
-      }, 450);
-    } else if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== 'inactive'
-    ) {
-      mediaRecorderRef.current.stop();
-    } else {
-      cleanupMedia();
-      updatePhase('idle');
-    }
-  }, [cleanupMedia, finalizeSpeechSession]);
+  }, [cleanupMedia, finalizeSpeechSession, startCloudRecorder, startVisualizer]);
 
   const cancel = useCallback(() => {
-    cancelledRef.current = true;
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.abort();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
+    sessionRef.current?.abort();
+    awaitingMicRef.current = false;
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    const recorder = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    audioChunksRef.current = [];
+    if (recognition) {
+      try { recognition.abort(); } catch { /* Already ended */ }
     }
-    if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state !== 'inactive'
-    ) {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {
-        // ignore
-      }
-    }
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
     cleanupMedia();
     setInterimText('');
     setElapsedMs(0);
     updatePhase('idle');
   }, [cleanupMedia]);
 
+  const stop = useCallback(() => {
+    if (awaitingMicRef.current) {
+      cancel();
+      return;
+    }
+    if (phaseRef.current !== 'listening') return;
+    if (sessionOptionsRef.current.soundFeedback) playFeedbackTone('stop');
+    updatePhase('processing');
+
+    const recognition = recognitionRef.current;
+    if (activeModeRef.current === 'speech' && recognition) {
+      try {
+        recognition.stop();
+        window.setTimeout(() => void finalizeSpeechSession(recognition), 800);
+      } catch {
+        void finalizeSpeechSession(recognition);
+      }
+    } else if (mediaRecorderRef.current?.state === 'recording') {
+      mediaRecorderRef.current.stop();
+    } else {
+      cancel();
+    }
+  }, [cancel, finalizeSpeechSession]);
+
   const runPolishOrDemo = useCallback(
     async (rawText: string, durationMs = 6000) => {
       if (phaseRef.current !== 'idle') return;
       setError(null);
       updatePhase('processing');
-      const result = await polishViaApiOrFallback(rawText, durationMs, false);
+      const session = new AbortController();
+      sessionRef.current = session;
+      sessionOptionsRef.current = optionsRef.current;
+      const result = await polishViaApiOrFallback(rawText, durationMs, session, true);
+      if (session.signal.aborted) return;
       updatePhase('idle');
       if (result.formattedText) {
         optionsRef.current.onComplete(result);
@@ -630,14 +690,26 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
   const transcribeUploadedFile = useCallback(async (file: File) => {
     if (phaseRef.current !== 'idle') return;
     setError(null);
+    if (!optionsRef.current.geminiEnabled || optionsRef.current.engine === 'instant') {
+      setError('Для загрузки аудио выберите облачный режим Gemini.');
+      return;
+    }
+    if (file.size > 16 * 1024 * 1024) {
+      setError('Выберите аудиофайл размером до 16 МБ.');
+      return;
+    }
+    const session = new AbortController();
+    sessionRef.current = session;
     updatePhase('processing');
     try {
       const audioBase64 = await blobToBase64(file);
+      if (session.signal.aborted) return;
       const { style, language, dictionary } = optionsRef.current;
       const mimeType = file.type || 'audio/webm';
       const response = await fetch('/api/transcribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.any([session.signal, AbortSignal.timeout(60000)]),
+        headers: { 'Content-Type': 'application/json', 'X-VoxFlow-Cloud': '1' },
         body: JSON.stringify({
           audioBase64,
           mimeType,
@@ -654,6 +726,7 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
       if (!response.ok) {
         throw new Error(data.error || 'Не удалось расшифровать аудиофайл.');
       }
+      if (session.signal.aborted) return;
       const formatted = (data.formattedText || data.rawText || '').trim();
       if (!formatted) {
         setError('В загруженном файле речь не обнаружена.');
@@ -661,15 +734,16 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
         optionsRef.current.onComplete({
           rawText: (data.rawText || formatted).trim(),
           formattedText: formatted,
-          durationMs: 8000,
+          durationMs: 0,
         });
       }
     } catch (err) {
+      if (session.signal.aborted) return;
       setError(
         err instanceof Error ? err.message : 'Ошибка загрузки аудиофайла.',
       );
     } finally {
-      updatePhase('idle');
+      if (!session.signal.aborted) updatePhase('idle');
     }
   }, []);
 
@@ -705,9 +779,9 @@ export function useDictationEngine(options: UseDictationEngineOptions) {
     return () => {
       active = false;
       statusRef?.removeEventListener?.('change', handlePermChange);
-      cleanupMedia();
+      cancel();
     };
-  }, [cleanupMedia]);
+  }, [cancel]);
 
   return {
     phase,

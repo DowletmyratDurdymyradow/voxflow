@@ -31,6 +31,7 @@ interface TtsWorkspaceProps {
   error: string | null;
   onClearError: () => void;
   downloadingWav: boolean;
+  geminiEnabled: boolean;
   onPlay: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -61,6 +62,7 @@ export function TtsWorkspace({
   error,
   onClearError,
   downloadingWav,
+  geminiEnabled,
   onPlay,
   onPause,
   onResume,
@@ -132,7 +134,7 @@ export function TtsWorkspace({
           </label>
           <select
             id="tts-engine-select"
-            value={settings.ttsEngine}
+            value={geminiEnabled ? settings.ttsEngine : 'stream-browser'}
             onChange={(e) => {
               onStop();
               onUpdateSettings({ ttsEngine: e.target.value as TtsEngine });
@@ -140,12 +142,12 @@ export function TtsWorkspace({
             className="mt-1.5 w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           >
             <option value="stream-browser">Онлайн-поток браузера</option>
-            <option value="gemini-stream">Нейро-поток (Gemini TTS)</option>
+            <option value="gemini-stream" disabled={!geminiEnabled}>Нейро-поток (Gemini TTS)</option>
           </select>
         </div>
 
         <div>
-          {settings.ttsEngine === 'gemini-stream' ? (
+          {geminiEnabled && settings.ttsEngine === 'gemini-stream' ? (
             <>
               <label
                 htmlFor="tts-gemini-voice"
@@ -220,7 +222,7 @@ export function TtsWorkspace({
         </div>
 
         <div>
-          {settings.ttsEngine === 'gemini-stream' ? (
+          {geminiEnabled && settings.ttsEngine === 'gemini-stream' ? (
             <>
               <label
                 htmlFor="tts-style-hint"

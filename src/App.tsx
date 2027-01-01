@@ -22,6 +22,7 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_SNIPPETS,
   getBridgeBaseUrl,
+  formatLocalDictation,
   matchesReleasedChordKey,
   matchesShortcut,
   resolveContextualShortcutAction,
@@ -89,6 +90,20 @@ export default function App() {
   );
   const [lastSavedToast, setLastSavedToast] = useState<string | null>(null);
   const [bridgeConnected, setBridgeConnected] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const geminiEnabled = geminiConfigured && settings.geminiEnabled;
+  const bridgeEnabled = isDesktopUrl || settings.desktopBridgeEnabled;
+
+  useEffect(() => {
+    const request = new AbortController();
+    fetch('/api/health', { signal: request.signal })
+      .then((response) => response.ok ? response.json() : null)
+      .then((health) => {
+        if (!request.signal.aborted) setGeminiConfigured(health?.geminiConfigured === true);
+      })
+      .catch(() => {});
+    return () => request.abort();
+  }, []);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const holdActiveRef = useRef(false);
@@ -207,26 +222,28 @@ export default function App() {
         words: stats.words,
         wpm: stats.wpm,
       };
-      setHistory((prev) => [entry, ...prev].slice(0, 100));
+      if (settings.saveHistory) setHistory((prev) => [entry, ...prev].slice(0, 100));
 
       // Send directly to Windows auto-paste only when user dictated into another active window
-      if (!document.hasFocus() && window.voxflowDesktop?.pasteText && expanded) {
+      if (result.target === 'electron' && !document.hasFocus() && window.voxflowDesktop?.pasteText && expanded) {
         window.voxflowDesktop.pasteText(expanded);
         showToast('Вставлено в активное окно');
         return;
       }
 
-      if (!document.hasFocus() && (isDesktopUrl || settings.desktopBridgeEnabled) && expanded) {
+      let pasteFailed = false;
+      if (result.target && bridgeEnabled && expanded) {
         pasteInFlightRef.current = true;
         try {
           const res = await fetch(`${getBridgeBaseUrl()}/paste`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text: expanded }),
+            signal: AbortSignal.timeout(2000),
+            body: JSON.stringify({ text: expanded, target: result.target }),
           });
           if (res.ok) {
             const payload = (await res.json()) as { pasted?: boolean };
-            if (payload.pasted !== false) {
+            if (payload.pasted === true) {
               justPastedAtRef.current = Date.now();
               showToast('Вставлено в активное окно Windows');
               return;
@@ -237,23 +254,24 @@ export default function App() {
         } finally {
           pasteInFlightRef.current = false;
         }
+        pasteFailed = true;
       }
 
       if (settings.autoCopy && expanded) {
         try {
           await navigator.clipboard.writeText(expanded);
-          showToast('Скопировано в буфер');
+          showToast(pasteFailed ? 'Окно сменилось или вставка недоступна. Текст скопирован.' : 'Скопировано в буфер');
         } catch {
-          showToast('Текст вставлен');
+          showToast(pasteFailed ? 'Автовставка недоступна. Текст в редакторе VoxFlow.' : 'Текст в редакторе VoxFlow.');
         }
       } else {
-        showToast('Текст вставлен');
+        showToast(pasteFailed ? 'Автовставка недоступна. Текст в редакторе VoxFlow.' : 'Текст в редакторе VoxFlow.');
       }
     },
     [
-      isDesktopUrl,
+      bridgeEnabled,
       settings.autoCopy,
-      settings.desktopBridgeEnabled,
+      settings.saveHistory,
       settings.engine,
       settings.language,
       settings.style,
@@ -263,16 +281,19 @@ export default function App() {
   );
 
   const dictation = useDictationEngine({
-    engine: settings.engine,
+    engine: geminiEnabled ? settings.engine : 'instant',
     style: settings.style,
     language: settings.language,
     dictionary,
     soundFeedback: settings.soundFeedback,
+    geminiEnabled,
+    desktopBridgeEnabled: bridgeEnabled,
     onComplete: handleDictationComplete,
   });
 
   const tts = useTtsEngine({
-    ttsEngine: settings.ttsEngine,
+    ttsEngine: geminiEnabled ? settings.ttsEngine : 'stream-browser',
+    geminiEnabled,
     geminiVoice: settings.geminiVoice,
     rate: settings.ttsRate,
     pitch: settings.ttsPitch,
@@ -280,7 +301,7 @@ export default function App() {
     languageHint: settings.language,
   });
 
-  const executeContextualAction = useCallback(() => {
+  const executeContextualAction = useCallback((target?: string) => {
     const action = resolveContextualShortcutAction({
       activeTab,
       hotkeyTargetMode: settings.hotkeyTargetMode,
@@ -293,7 +314,7 @@ export default function App() {
         if (activeTab !== 'dictation' && activeTab !== 'tts') {
           setActiveTab('dictation');
         }
-        dictation.start();
+        void dictation.start(target);
         break;
       case 'dictation-stop':
         dictation.stop();
@@ -328,13 +349,13 @@ export default function App() {
         if (settings.triggerMode === 'hold') {
           if (dictation.phase === 'idle') {
             holdActiveRef.current = true;
-            dictation.start();
+            void dictation.start('electron');
           }
         } else {
-          executeContextualAction();
+          executeContextualAction('electron');
         }
       } else if (cmd === 'RELEASE' && settings.triggerMode === 'hold') {
-        if (holdActiveRef.current && dictation.phase === 'listening') {
+        if (holdActiveRef.current) {
           holdActiveRef.current = false;
           dictation.stop();
         }
@@ -356,7 +377,7 @@ export default function App() {
 
   // Windows Native Tray Host Bridge Listener (SSE real-time stream + /events fallback)
   useEffect(() => {
-    if (window.voxflowDesktop?.isDesktop) return;
+    if (window.voxflowDesktop?.isDesktop || new URLSearchParams(window.location.search).has('unlock_mic')) return;
     if (!isDesktopUrl && !settings.desktopBridgeEnabled) {
       setBridgeConnected(false);
       return;
@@ -365,7 +386,7 @@ export default function App() {
     let cancelled = false;
     let es: EventSource | null = null;
 
-    const handleBridgeAction = (action?: string) => {
+    const handleBridgeAction = ({ action, target }: { action?: string; target?: string }) => {
       if (cancelled || !action || action === 'none') return;
       const { dictation: d, executeContextualAction: execAction, triggerMode } =
         bridgeHandlersRef.current;
@@ -374,13 +395,13 @@ export default function App() {
         if (triggerMode === 'hold') {
           if (d.phase === 'idle') {
             holdActiveRef.current = true;
-            d.start();
+            void d.start(target);
           }
         } else {
-          execAction();
+          execAction(target);
         }
       } else if (action === 'release' && triggerMode === 'hold') {
-        if (holdActiveRef.current && d.phase === 'listening') {
+        if (holdActiveRef.current) {
           holdActiveRef.current = false;
           d.stop();
         }
@@ -392,11 +413,13 @@ export default function App() {
       es.onopen = () => {
         if (!cancelled) setBridgeConnected(true);
       };
+      es.onerror = () => {
+        if (!cancelled) setBridgeConnected(false);
+      };
       es.onmessage = (ev) => {
         if (!cancelled) setBridgeConnected(true);
         try {
-          const data = JSON.parse(ev.data) as { action?: string };
-          handleBridgeAction(data.action);
+          handleBridgeAction(JSON.parse(ev.data));
         } catch {
           // ignore malformed event
         }
@@ -405,17 +428,20 @@ export default function App() {
       es = null;
     }
 
+    let polling = false;
     const poll = async () => {
-      if (cancelled) return;
+      if (cancelled || polling) return;
       if (es && es.readyState === EventSource.OPEN) return;
+      polling = true;
       try {
-        const res = await fetch(`${getBridgeBaseUrl()}/events`);
-        if (!res.ok) return;
+        const res = await fetch(getBridgeBaseUrl() + '/events', { signal: AbortSignal.timeout(1000) });
+        if (!res.ok) throw new Error('Windows bridge unavailable');
         if (!cancelled) setBridgeConnected(true);
-        const data = (await res.json()) as { action?: string };
-        handleBridgeAction(data.action);
+        handleBridgeAction(await res.json());
       } catch {
         if (!cancelled) setBridgeConnected(false);
+      } finally {
+        polling = false;
       }
     };
 
@@ -429,7 +455,7 @@ export default function App() {
 
   // Sync floating native HUD pill when dictating in another Windows app
   useEffect(() => {
-    if (window.voxflowDesktop?.isDesktop) return;
+    if (window.voxflowDesktop?.isDesktop || new URLSearchParams(window.location.search).has('unlock_mic')) return;
     if (!isDesktopUrl && !settings.desktopBridgeEnabled) return;
 
     const sendStatus = () => {
@@ -442,6 +468,9 @@ export default function App() {
           phaseToSend = 'listening';
           message = dictation.interimText.trim() || 'Слушаю... (Ctrl + Win — готово)';
         }
+      } else if (dictation.error && !document.hasFocus()) {
+        phaseToSend = 'error';
+        message = dictation.micBlocked ? 'Разрешите доступ к микрофону' : 'Проверьте ошибку в VoxFlow';
       } else if (dictation.phase === 'processing') {
         if (!document.hasFocus()) {
           phaseToSend = 'processing';
@@ -474,6 +503,8 @@ export default function App() {
   }, [
     dictation.interimText,
     dictation.phase,
+    dictation.error,
+    dictation.micBlocked,
     isDesktopUrl,
     settings.desktopBridgeEnabled,
   ]);
@@ -482,7 +513,7 @@ export default function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
-        if (dictation.phase === 'listening') {
+        if (dictation.phase !== 'idle') {
           e.preventDefault();
           holdActiveRef.current = false;
           dictation.cancel();
@@ -499,7 +530,7 @@ export default function App() {
 
       e.preventDefault();
       e.stopPropagation();
-      if (e.repeat) return;
+      if (e.repeat || (bridgeConnected && settings.shortcut.isChordOnly)) return;
 
       const action = resolveContextualShortcutAction({
         activeTab,
@@ -529,9 +560,7 @@ export default function App() {
         matchesReleasedChordKey(e.code, settings.shortcut)
       ) {
         holdActiveRef.current = false;
-        if (dictation.phase === 'listening') {
-          dictation.stop();
-        }
+        dictation.stop();
       }
     };
 
@@ -543,6 +572,7 @@ export default function App() {
     };
   }, [
     activeTab,
+    bridgeConnected,
     dictation,
     executeContextualAction,
     settings.hotkeyTargetMode,
@@ -554,11 +584,15 @@ export default function App() {
   const handlePolishCurrentEditor = async () => {
     if (!editorText.trim() || dictation.phase !== 'idle') return;
     const raw = editorText;
+    const localText = formatLocalDictation(raw, settings.style, dictionary);
+    const useGemini = geminiEnabled && settings.engine !== 'instant' && settings.style !== 'raw';
     const result = await (async () => {
+      if (!useGemini) return localText;
       try {
         const res = await fetch('/api/polish', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(12000),
+          headers: { 'Content-Type': 'application/json', 'X-VoxFlow-Cloud': '1' },
           body: JSON.stringify({
             rawText: raw,
             style: settings.style,
@@ -573,11 +607,11 @@ export default function App() {
       } catch {
         // fallback below
       }
-      return raw.trim();
+      showToast("Gemini недоступен. Применено базовое оформление.");
+      return localText;
     })();
     const finalExpanded = applySnippets(result, snippets);
-    setEditorText(finalExpanded);
-    showToast('Текст оформлен');
+    setEditorText((current) => current === raw ? finalExpanded : current);
   };
 
   return (
@@ -588,7 +622,7 @@ export default function App() {
         dictationPhase={dictation.phase}
         ttsPhase={tts.phase}
         shortcut={settings.shortcut}
-        onPrimaryAction={executeContextualAction}
+        onPrimaryAction={() => executeContextualAction()}
       />
 
       <div className="flex flex-1">
@@ -597,6 +631,7 @@ export default function App() {
           onUpdateSettings={updateSettings}
           history={history}
           onOpenWindows={() => setActiveTab('windows')}
+          geminiEnabled={geminiEnabled}
         />
 
         <main className="flex min-w-0 flex-1 flex-col">
@@ -615,6 +650,7 @@ export default function App() {
               onRunDemo={(raw, dur) => dictation.runPolishOrDemo(raw, dur)}
               onPolishCurrentText={handlePolishCurrentEditor}
               onUploadAudio={(file) => dictation.transcribeUploadedFile(file)}
+              geminiEnabled={geminiEnabled}
               onSendToTts={() => {
                 setTtsText(editorText);
                 setActiveTab('tts');
@@ -639,6 +675,7 @@ export default function App() {
               error={tts.error}
               onClearError={tts.clearError}
               downloadingWav={tts.downloadingWav}
+              geminiEnabled={geminiEnabled}
               onPlay={() => tts.play(ttsText)}
               onPause={() => tts.pause()}
               onResume={() => tts.resume()}
@@ -706,7 +743,14 @@ export default function App() {
           {activeTab === 'windows' && (
             <WindowsView
               settings={settings}
-              onUpdateSettings={updateSettings}
+              onUpdateSettings={(patch) => {
+                if (patch.geminiEnabled === false) {
+                  dictation.cancel();
+                  tts.stop();
+                }
+                updateSettings(patch);
+              }}
+              geminiConfigured={geminiConfigured}
               isDesktopMode={isDesktopUrl}
               bridgeConnected={bridgeConnected}
             />
@@ -723,7 +767,7 @@ export default function App() {
         audioLevels={dictation.audioLevels}
         shortcut={settings.shortcut}
         triggerMode={settings.triggerMode}
-        onStartDictation={dictation.start}
+        onStartDictation={() => void dictation.start()}
         onStopDictation={dictation.stop}
         onCancelDictation={dictation.cancel}
         onTtsToggle={() => tts.togglePlayPause(ttsText)}
