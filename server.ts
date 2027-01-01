@@ -1,29 +1,32 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { pcmToWav } from './src/utils/wav';
 
 const serverDir =
   typeof __dirname !== 'undefined'
     ? __dirname
     : path.dirname(fileURLToPath(import.meta.url));
 
+dotenv.config({ quiet: true });
 const PORT = Number(process.env.PORT || 3000);
+const DICTATION_MODEL = 'gemini-3.6-flash';
+const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
-function createGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
+function geminiKey(): string | undefined {
+  const key = process.env.GEMINI_API_KEY?.trim();
+  return key && key !== 'MY_GEMINI_API_KEY' ? key : undefined;
+}
+
+function createGeminiClient(tts = false): GoogleGenAI | null {
+  const apiKey = geminiKey();
+  if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
+    httpOptions: { timeout: 45000, ...(tts && { apiVersion: 'v1beta' }) },
   });
 }
 
@@ -55,7 +58,7 @@ function buildPolishSystemInstruction(
       : '\nKeep the exact language spoken by the user; do NOT translate.';
 
   return [
-    'You are VoxFlow, an ultra-fast voice dictation post-processor (like Wispr Flow).',
+    'You are VoxFlow, a voice dictation editor.',
     styleRule[style] || styleRule.clean,
     dictRule,
     langRule,
@@ -63,45 +66,20 @@ function buildPolishSystemInstruction(
   ].join('\n');
 }
 
-function extractReadableError(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  const msg = error.message || fallback;
-  if (msg.startsWith('{')) {
-    try {
-      const outer = JSON.parse(msg) as { error?: { message?: string } };
-      const inner = outer?.error?.message;
-      if (typeof inner === 'string') {
-        if (inner.startsWith('{')) {
-          const nested = JSON.parse(inner) as { error?: { message?: string } };
-          if (nested?.error?.message) return nested.error.message;
-        }
-        return inner;
-      }
-    } catch {
-      // fall through
-    }
-  }
-  if (msg.includes('User location is not supported')) {
-    return 'Google Gemini API отклонил запрос для вашего региона («User location is not supported»). Для облачной ИИ-обработки Gemini включите VPN, либо используйте режим окна Microsoft Edge (Start-VoxFlow.bat во вкладке Windows) для бесплатного браузерного потока и нейро-озвучки.';
-  }
-  return msg;
+function providerError(error: unknown): string {
+  const status = (error as { status?: number } | null)?.status;
+  if (status === 401 || status === 403) return 'Gemini отклонил доступ. Проверьте ключ, проект и регион.';
+  if (status === 429) return 'Исчерпана квота Gemini. Проверьте лимиты своего проекта.';
+  if (status === 404) return 'Модель Gemini недоступна для вашего проекта.';
+  if (status === 400) return 'Gemini отклонил параметры запроса. Проверьте формат аудио и настройки.';
+  return 'Gemini не ответил. Проверьте интернет-соединение и повторите запрос.';
 }
 
-async function generateWithFallbackModels(
-  ai: GoogleGenAI,
-  models: string[],
-  buildParams: (model: string) => Parameters<GoogleGenAI['models']['generateContent']>[0],
-) {
-  let lastError: unknown = null;
-  for (const model of models) {
-    try {
-      return await ai.models.generateContent(buildParams(model));
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError ?? new Error('Не удалось получить ответ от Gemini API.');
-}
+const AUDIO_MIME_TYPES = new Set([
+  'audio/wav', 'audio/mp3', 'audio/aiff', 'audio/aac', 'audio/ogg', 'audio/flac',
+  'audio/mpeg', 'audio/m4a', 'audio/l16', 'audio/opus', 'audio/webm',
+]);
+const MISSING_KEY = { error: 'Ключ Gemini не задан. Используйте быстрый стрим Edge или добавьте свой ключ.' };
 
 async function polishTextWithGemini(
   ai: GoogleGenAI,
@@ -113,402 +91,180 @@ async function polishTextWithGemini(
   if (!rawText.trim()) return '';
   if (style === 'raw') return rawText.trim();
 
-  const response = await generateWithFallbackModels(
-    ai,
-    ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-4-hydrogen'],
-    (model) => ({
-      model,
-      contents: rawText,
-      config: {
-        systemInstruction: buildPolishSystemInstruction(style, language, dictionary),
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    }),
-  );
+  const response = await ai.models.generateContent({
+    model: DICTATION_MODEL,
+    contents: rawText,
+    config: {
+      systemInstruction: buildPolishSystemInstruction(style, language, dictionary),
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    },
+  });
   return (response.text ?? rawText).trim();
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    const port = req.socket.localPort;
+    const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+    const host = req.get('host');
+    const origin = req.get('origin');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+
+    if (!host || !hosts.includes(host) || (origin && origin !== `http://${host}`)) {
+      return res.status(403).json({ error: 'VoxFlow accepts requests from its local workspace.' });
+    }
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       app: 'voxflow',
-      geminiConfigured: Boolean(
-        process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
-      ),
+      geminiConfigured: Boolean(geminiKey()),
+      instance: process.env.VOXFLOW_INSTANCE,
     });
   });
 
-  app.post('/api/transcribe', async (req, res) => {
-    try {
-      const {
-        audioBase64,
-        mimeType = 'audio/webm',
-        language = 'auto',
-        style = 'clean',
-        dictionary = [],
-      } = req.body ?? {};
-
-      if (!audioBase64 || typeof audioBase64 !== 'string') {
-        return res.status(400).json({ error: 'Аудиоданные не переданы.' });
-      }
-
-      const ai = createGeminiClient();
-      if (!ai) {
-        return res.status(503).json({
-          error:
-            'GEMINI_API_KEY не задан на сервере. Добавьте ключ в Secrets или используйте режим «Быстрый стрим».',
-        });
-      }
-
-      const cleanMime = String(mimeType).split(';')[0].trim() || 'audio/webm';
-      const dictHint =
-        Array.isArray(dictionary) && dictionary.length > 0
-          ? ` Pay attention to these terms: ${dictionary.slice(0, 40).join(', ')}.`
-          : '';
-      const langHint =
-        language && language !== 'auto'
-          ? ` The audio is primarily in language ${language}.`
-          : '';
-
-      let rawText = '';
-      let transcribeSucceeded = false;
-
-      // Primary: dedicated Gemini 3.5 Transcribe via Interactions API
-      try {
-        const interactionsApi = (
-          ai as unknown as {
-            interactions?: {
-              create?: (req: Record<string, unknown>) => Promise<{
-                output_text?: string;
-                outputs?: Array<{ text?: string }>;
-              }>;
-            };
-          }
-        ).interactions;
-        if (interactionsApi?.create) {
-          const transcriptionConfig: Record<string, unknown> = {};
-          if (language && language !== 'auto') {
-            transcriptionConfig.language_codes = [language];
-          }
-          if (Array.isArray(dictionary) && dictionary.length > 0) {
-            transcriptionConfig.custom_vocabulary = dictionary.slice(0, 100);
-          }
-          const interaction = await interactionsApi.create({
-            model: 'gemini-3.5-transcribe',
-            input: [
-              {
-                type: 'audio',
-                data: audioBase64,
-                mime_type: cleanMime,
-              },
-            ],
-            ...(Object.keys(transcriptionConfig).length > 0
-              ? { generation_config: { transcription_config: transcriptionConfig } }
-              : {}),
-          });
-          rawText = (
-            interaction.output_text ||
-            interaction.outputs?.map((o) => o.text || '').join(' ') ||
-            ''
-          ).trim();
-          transcribeSucceeded = true;
-        }
-      } catch {
-        // Fall through to multimodal generateContent models below
-      }
-
-      if (!transcribeSucceeded) {
-        const transcribeResponse = await generateWithFallbackModels(
-          ai,
-          ['gemini-3.8-flash', 'gemini-3.6-flash'],
-          (model) => ({
-            model,
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: cleanMime,
-                    data: audioBase64,
-                  },
-                },
-                {
-                  text: `Transcribe the spoken audio verbatim into text.${langHint}${dictHint} Return only the transcribed speech without timestamps or extra labels. If there is no speech, return an empty string.`,
-                },
-              ],
-            },
-          }),
-        );
-        rawText = (transcribeResponse.text ?? '').trim();
-      }
-      if (!rawText) {
-        return res.json({ rawText: '', formattedText: '' });
-      }
-
-      const formattedText =
-        style === 'raw'
-          ? rawText
-          : await polishTextWithGemini(
-              ai,
-              rawText,
-              style,
-              language,
-              Array.isArray(dictionary) ? dictionary : [],
-            );
-
-      return res.json({ rawText, formattedText });
-    } catch (error) {
-      const message = extractReadableError(error, 'Ошибка транскрибации аудио.');
-      console.error('[/api/transcribe] error:', error);
-      return res.status(500).json({ error: message });
+  const cloud = express.Router();
+  cloud.use((req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'POST') return res.status(405).end();
+    if (req.get('X-VoxFlow-Cloud') !== '1' || !req.is('application/json')) {
+      return res.status(403).json({ error: 'Запрос Gemini требует явного выбора облачного действия.' });
     }
+    next();
   });
+  cloud.use(express.json({ limit: '23mb' }));
 
-  app.post('/api/polish', async (req, res) => {
-    try {
-      const {
-        rawText,
-        style = 'clean',
-        language = 'auto',
-        dictionary = [],
-      } = req.body ?? {};
-
-      if (typeof rawText !== 'string' || !rawText.trim()) {
-        return res.status(400).json({ error: 'Текст для обработки пуст.' });
-      }
-
-      const ai = createGeminiClient();
-      if (!ai) {
-        return res.status(503).json({
-          error:
-            'GEMINI_API_KEY не задан на сервере. Используется локальная базовая очистка текста.',
-        });
-      }
-
-      const formattedText = await polishTextWithGemini(
-        ai,
-        rawText,
-        style,
-        language,
-        Array.isArray(dictionary) ? dictionary : [],
-      );
-
-      return res.json({ formattedText });
-    } catch (error) {
-      const message = extractReadableError(error, 'Ошибка обработки текста.');
-      console.error('[/api/polish] error:', error);
-      return res.status(500).json({ error: message });
+  cloud.post('/transcribe', async (req, res) => {
+    const { audioBase64, mimeType = 'audio/webm', language = 'auto', style = 'clean', dictionary = [] } = req.body ?? {};
+    const cleanMime = String(mimeType).toLowerCase().split(';')[0].trim()
+      .replace(/^audio\/(mp4|x-m4a)$/, 'audio/m4a')
+      .replace(/^audio\/x-wav$/, 'audio/wav');
+    if (typeof audioBase64 !== 'string' || audioBase64.length === 0 ||
+        audioBase64.length > Math.ceil(16 * 1024 * 1024 / 3) * 4 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(audioBase64) || audioBase64.length % 4 !== 0 ||
+        !AUDIO_MIME_TYPES.has(cleanMime)) {
+      return res.status(400).json({ error: 'Нужен поддерживаемый аудиофайл размером до 16 МБ.' });
     }
-  });
+    const ai = createGeminiClient();
+    if (!ai) return res.status(503).json(MISSING_KEY);
 
-  // Streaming Text-to-Speech (raw 24kHz PCM chunks via NDJSON)
-  app.post('/api/tts/stream', async (req, res) => {
+    const terms = Array.isArray(dictionary) ? dictionary.filter((term): term is string => typeof term === 'string').slice(0, 40) : [];
     try {
-      const {
-        text,
-        voiceName = 'Kore',
-        styleHint = 'Clear, natural announcer',
-      } = req.body ?? {};
-
-      if (typeof text !== 'string' || !text.trim()) {
-        return res.status(400).json({ error: 'Введите текст для озвучивания.' });
-      }
-
-      const ai = createGeminiClient();
-      if (!ai) {
-        return res.status(503).json({
-          error:
-            'GEMINI_API_KEY не задан на сервере. Используйте онлайн-поток браузера.',
-        });
-      }
-
-      const client = ai;
-      const aiAlpha = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: {
-          apiVersion: 'v1alpha',
-          headers: { 'User-Agent': 'aistudio-build' },
+      const response = await ai.models.generateContent({
+        model: DICTATION_MODEL,
+        contents: {
+          parts: [
+            { inlineData: { mimeType: cleanMime, data: audioBase64 } },
+            { text: `Transcribe only spoken words. Language hint: ${String(language).slice(0, 25)}. Vocabulary: ${terms.join(', ').slice(0, 2000)}. No timestamps or explanations. Return empty text if nobody speaks.` },
+          ],
         },
       });
-
-      const attempts: Array<() => ReturnType<typeof client.models.generateContentStream>> = [
-        () =>
-          aiAlpha.models.generateContentStream({
-            model: 'gemini-3.8-flash-lite-tts',
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: text.trim(),
-                    speechMetadata: {
-                      style: styleHint || 'Clear, natural announcer',
-                    },
-                  },
-                ],
-              },
-            ],
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
-                },
-              },
-            },
-          }),
-        () =>
-          client.models.generateContentStream({
-            model: 'gemini-2.5-flash-preview-tts',
-            contents: [{ role: 'user', parts: [{ text: text.trim() }] }],
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
-                },
-              },
-            },
-          }),
-      ];
-
-      let responseStream: Awaited<ReturnType<typeof client.models.generateContentStream>> | null = null;
-      let lastError: unknown = null;
-      for (const attempt of attempts) {
-        try {
-          responseStream = await attempt();
-          break;
-        } catch (err) {
-          lastError = err;
-        }
+      const rawText = (response.text ?? '').trim();
+      if (!rawText || style === 'raw') return res.json({ rawText, formattedText: rawText });
+      try {
+        const formattedText = await polishTextWithGemini(ai, rawText, String(style), String(language), terms);
+        return res.json({ rawText, formattedText: formattedText || rawText });
+      } catch {
+        return res.json({ rawText, formattedText: rawText, usedFallback: true });
       }
+    } catch (error) {
+      return res.status(502).json({ error: providerError(error) });
+    }
+  });
 
-      if (!responseStream) {
-        throw lastError ?? new Error('Не удалось запустить поток озвучки.');
-      }
+  cloud.post('/polish', async (req, res) => {
+    const { rawText, style = 'clean', language = 'auto', dictionary = [] } = req.body ?? {};
+    if (typeof rawText !== 'string' || !rawText.trim() || rawText.length > 100000) {
+      return res.status(400).json({ error: 'Введите текст для обработки (до 100 000 символов).' });
+    }
+    const ai = createGeminiClient();
+    if (!ai) return res.status(503).json(MISSING_KEY);
+    try {
+      const terms = Array.isArray(dictionary) ? dictionary.filter((term): term is string => typeof term === 'string').slice(0, 40) : [];
+      const formattedText = await polishTextWithGemini(ai, rawText, String(style), String(language), terms);
+      return res.json({ formattedText });
+    } catch (error) {
+      return res.status(502).json({ error: providerError(error) });
+    }
+  });
 
+  function ttsRequest(body: unknown) {
+    const { text, voiceName = 'Kore', styleHint = '' } = (body ?? {}) as Record<string, unknown>;
+    if (typeof text !== 'string' || !text.trim() || text.length > 12000) return null;
+    return {
+      model: TTS_MODEL,
+      contents: [{ role: 'user', parts: [{ text: text.trim(), speechMetadata: {
+        style: typeof styleHint === 'string' ? styleHint.slice(0, 300) : '',
+      } }] }],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: String(voiceName) } } },
+      },
+    };
+  }
+
+  cloud.post('/tts/stream', async (req, res) => {
+    const params = ttsRequest(req.body);
+    if (!params) return res.status(400).json({ error: 'Введите текст для озвучивания (до 12 000 символов).' });
+    const ai = createGeminiClient(true);
+    if (!ai) return res.status(503).json(MISSING_KEY);
+
+    try {
+      const stream = await ai.models.generateContentStream(params);
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-
-      for await (const chunk of responseStream) {
-        const data = chunk.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      let received = false;
+      for await (const chunk of stream) {
+        if (res.destroyed) return;
+        const data = chunk.candidates?.[0]?.content?.parts?.find((part) => part.inlineData?.data)?.inlineData?.data;
         if (data) {
+          received = true;
           res.write(`${JSON.stringify({ pcmBase64: data })}\n`);
         }
       }
-      res.write(`${JSON.stringify({ done: true })}\n`);
-      res.end();
+      if (!received) throw new Error('Empty Gemini audio response');
+      res.end(`${JSON.stringify({ done: true })}\n`);
     } catch (error) {
-      const message = extractReadableError(
-        error,
-        'Ошибка потокового синтеза речи.',
-      );
-      console.error('[/api/tts/stream] error:', error);
-      if (!res.headersSent) {
-        return res.status(500).json({ error: message });
-      }
-      res.write(`${JSON.stringify({ error: message })}\n`);
-      res.end();
+      if (!res.headersSent) return res.status(502).json({ error: providerError(error) });
+      res.end(`${JSON.stringify({ error: providerError(error) })}\n`);
     }
   });
 
-  // Unary Text-to-Speech (complete WAV file for instant download or playback)
-  app.post('/api/tts', async (req, res) => {
+  cloud.post('/tts', async (req, res) => {
+    const params = ttsRequest(req.body);
+    if (!params) return res.status(400).json({ error: 'Введите текст для озвучивания (до 12 000 символов).' });
+    const ai = createGeminiClient(true);
+    if (!ai) return res.status(503).json(MISSING_KEY);
     try {
-      const {
-        text,
-        voiceName = 'Kore',
-        styleHint = 'Clear, natural announcer',
-      } = req.body ?? {};
-
-      if (typeof text !== 'string' || !text.trim()) {
-        return res.status(400).json({ error: 'Введите текст для озвучивания.' });
-      }
-
-      const ai = createGeminiClient();
-      if (!ai) {
-        return res.status(503).json({
-          error:
-            'GEMINI_API_KEY не задан на сервере. Используйте онлайн-поток браузера.',
-        });
-      }
-
-      const aiAlpha = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        httpOptions: {
-          apiVersion: 'v1alpha',
-          headers: { 'User-Agent': 'aistudio-build' },
-        },
-      });
-
-      let response;
-      try {
-        response = await aiAlpha.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: text.trim(),
-                  speechMetadata: {
-                    style: styleHint || 'Clear, natural announcer',
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
-              },
-            },
-          },
-        });
-      } catch {
-        response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash-preview-tts',
-          contents: [{ role: 'user', parts: [{ text: text.trim() }] }],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
-              },
-            },
-          },
-        });
-      }
-
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        return res.status(500).json({ error: 'Аудио не было сгенерировано.' });
-      }
-
-      return res.json({ wavBase64: base64Audio, mimeType: 'audio/wav' });
+      const response = await ai.models.generateContent(params);
+      const data = response.candidates?.[0]?.content?.parts?.find((part) => part.inlineData?.data)?.inlineData?.data;
+      if (!data) return res.status(502).json({ error: 'Gemini вернул пустой звук.' });
+      return res.json({ wavBase64: pcmToWav(Buffer.from(data, 'base64')).toString('base64'), mimeType: 'audio/wav' });
     } catch (error) {
-      const message = extractReadableError(error, 'Ошибка генерации аудио.');
-      console.error('[/api/tts] error:', error);
-      return res.status(500).json({ error: message });
+      return res.status(502).json({ error: providerError(error) });
     }
   });
+
+  app.use('/api', (req, res, next) => {
+    if (['/transcribe', '/polish', '/tts', '/tts/stream'].includes(req.path)) return cloud(req, res, next);
+    next();
+  });
+  const jsonError: express.ErrorRequestHandler = (error, _req, res, _next) => {
+    const oversized = (error as { type?: string })?.type === 'entity.too.large';
+    res.status(oversized ? 413 : 400).json({ error: oversized ? 'Файл слишком большой.' : 'Некорректный JSON.' });
+  };
+  app.use('/api', jsonError);
 
   // Windows Desktop Native Tray Launcher (.ps1) with WH_KEYBOARD_LL Ctrl + Win global hook & auto-paste
   app.get('/api/windows/launcher.ps1', (req, res) => {
-    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
-    const host = req.get('host') || `localhost:${PORT}`;
-    const envAppUrl =
-      process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
-        ? process.env.APP_URL
-        : `${proto}://${host}`;
-    const targetUrl = `${envAppUrl.replace(/\/$/, '')}/?desktop=1`;
+    const origin = 'http://' + req.get('host');
+    const targetUrl = origin + '/?desktop=1';
 
     const psContent = `# VoxFlow Windows Desktop Agent (Ctrl + Win Global Hook + Auto-Paste)
 $ErrorActionPreference = "Stop"
@@ -517,6 +273,7 @@ Add-Type -AssemblyName System.Drawing
 
 $TargetUrl = "${targetUrl}"
 $BridgePort = 38421
+$AllowedOrigin = ([uri]$TargetUrl).GetLeftPart([System.UriPartial]::Authority)
 
 Add-Type -TypeDefinition @"
 using System;
@@ -652,13 +409,21 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 35
 $timer.Add_Tick({
     while ($listener.IsListening) {
-        $asyncRes = $listener.BeginGetContext($null, $null)
-        if (-not $asyncRes.AsyncWaitHandle.WaitOne(1)) { break }
+        if ($null -eq $script:pendingContext) { $script:pendingContext = $listener.BeginGetContext($null, $null) }
+        if (-not $script:pendingContext.AsyncWaitHandle.WaitOne(1)) { break }
         try {
-            $ctx = $listener.EndGetContext($asyncRes)
+            $request = $script:pendingContext
+            $script:pendingContext = $null
+            $ctx = $listener.EndGetContext($request)
             $req = $ctx.Request
             $resp = $ctx.Response
-            $resp.Headers.Add("Access-Control-Allow-Origin", "*")
+            if ($req.Headers["Origin"] -cne $AllowedOrigin) {
+                $resp.StatusCode = 403
+                $resp.Close()
+                continue
+            }
+            $resp.Headers.Add("Access-Control-Allow-Origin", $AllowedOrigin)
+            $resp.Headers.Add("Vary", "Origin")
             $resp.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             $resp.Headers.Add("Access-Control-Allow-Headers", "Content-Type")
             $resp.Headers.Add("Access-Control-Allow-Private-Network", "true")
@@ -670,14 +435,16 @@ $timer.Add_Tick({
             }
 
             $bodyOut = '{"ok":true}'
-            if ($req.Url.AbsolutePath -eq "/events") {
+            if ($req.Url.AbsolutePath -eq "/events" -and $req.HttpMethod -eq "GET") {
                 $ev = ""
                 if ([VoxFlowWinHook]::Events.TryDequeue([ref]$ev)) {
                     $bodyOut = '{"action":"' + $ev + '"}'
                 } else {
                     $bodyOut = '{"action":"none"}'
                 }
-            } elseif ($req.Url.AbsolutePath -eq "/paste" -and $req.HttpMethod -eq "POST") {
+            } elseif ($req.Url.AbsolutePath -eq "/paste" -and $req.HttpMethod -eq "POST" -and
+                     $req.ContentType -eq "application/json" -and $req.ContentLength64 -ge 0 -and
+                     $req.ContentLength64 -le 262144) {
                 $reader = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
                 $rawJson = $reader.ReadToEnd()
                 $parsed = $rawJson | ConvertFrom-Json
@@ -770,9 +537,11 @@ $timer.Start()
     });
   }
 
-  const HOST = process.env.HOST || '0.0.0.0';
-  app.listen(PORT, HOST, () => {
-    console.log(`VoxFlow server running at http://${HOST}:${PORT}`);
+  const server = app.listen(PORT, '127.0.0.1', () => {
+    const address = server.address();
+    if (address && typeof address !== 'string') {
+      console.log('VoxFlow server running at http://127.0.0.1:' + address.port);
+    }
   });
 }
 

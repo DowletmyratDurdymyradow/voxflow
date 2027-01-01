@@ -63,4 +63,6 @@ export interface FlowSettings {
   ttsPitch: number;
   ttsStyleHint: string;
   desktopBridgeEnabled: boolean;
+  geminiEnabled: boolean;
+  saveHistory: boolean;
 }

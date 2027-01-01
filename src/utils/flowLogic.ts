@@ -3,6 +3,7 @@ import type {
   DictationLanguage,
   FlowSettings,
   FlowStyle,
+  DictationEngine,
   HotkeyTargetMode,
   ShortcutConfig,
   TtsPhase,
@@ -40,6 +41,8 @@ export const DEFAULT_SETTINGS: FlowSettings = {
   ttsPitch: 1.0,
   ttsStyleHint: 'Естественный, чёткий голос диктора',
   desktopBridgeEnabled: false,
+  geminiEnabled: false,
+  saveHistory: true,
 };
 
 export const DEFAULT_DICTIONARY: string[] = [
@@ -221,12 +224,33 @@ export function applySnippets(text: string, snippets: VoiceSnippet[]): string {
 }
 
 export function cleanTranscriptBasic(text: string): string {
-  const collapsed = text.replace(/\s+/g, ' ').trim();
-  if (!collapsed) return '';
-  const fixedPunctuation = collapsed
-    .replace(/\s+([.,!?;:])/g, '$1')
-    .replace(/([.,!?;:])([^\s.,!?;:)"»])/g, '$1 $2');
+  const normalized = text.replace(/[^\S\r\n]+/g, ' ').trim();
+  const fixedPunctuation = normalized.replace(/ +([,!?;]|\.(?= |$))/g, '$1');
   return fixedPunctuation.charAt(0).toUpperCase() + fixedPunctuation.slice(1);
+}
+
+export function formatLocalDictation(text: string, style: FlowStyle, dictionary: string[]): string {
+  if (style === 'raw') return text.trim();
+  const formatted = cleanTranscriptBasic(
+    text.replace(/(^|[\s,])(?:э{2,}|м{2,}|u+m+|u+h+)(?:,|(?=\s|$))/giu, '$1'),
+  );
+  if (!formatted || !dictionary.length) return formatted;
+  const terms = new Map(dictionary.map((term) => [term.toLowerCase(), term]));
+  const alternatives = [...terms.keys()].filter(Boolean).sort((a, b) => b.length - a.length)
+    .map((term) => term.replace(/[.*+?^\${}()|[\]\\]/g, '\\$&'));
+  if (!alternatives.length) return formatted;
+  const pattern = new RegExp('(^|[^\\p{L}\\p{N}_])(' + alternatives.join('|') + ')(?![\\p{L}\\p{N}_])', 'giu');
+  return formatted.replace(pattern, (_, prefix: string, term: string) => prefix + (terms.get(term.toLowerCase()) ?? term));
+}
+
+export function resolveDictationInput(
+  engine: DictationEngine,
+  speechSupported: boolean,
+  geminiEnabled: boolean,
+): 'speech' | 'cloud' | 'unsupported' | 'needs-gemini' {
+  if (engine === 'instant') return speechSupported ? 'speech' : 'unsupported';
+  if (!geminiEnabled) return 'needs-gemini';
+  return engine === 'hybrid' && speechSupported ? 'speech' : 'cloud';
 }
 
 export function smartInsertText(
@@ -308,7 +332,7 @@ export function getStyleLabel(style: FlowStyle): string {
 export function getLanguageLabel(lang: DictationLanguage): string {
   switch (lang) {
     case 'auto':
-      return 'Автоопределение';
+      return 'Язык браузера';
     case 'ru-RU':
       return 'Русский';
     case 'en-US':

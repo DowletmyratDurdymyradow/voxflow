@@ -15,6 +15,7 @@ export interface BrowserVoiceOption {
 interface UseTtsEngineOptions {
   ttsEngine: TtsEngine;
   geminiVoice: GeminiVoiceName;
+  geminiEnabled: boolean;
   rate: number;
   pitch: number;
   styleHint: string;
@@ -156,7 +157,7 @@ export function useTtsEngine(options: UseTtsEngineOptions) {
 
         const response = await fetch('/api/tts/stream', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-VoxFlow-Cloud': '1' },
           signal: controller.signal,
           body: JSON.stringify({
             text: trimmed,
@@ -383,6 +384,10 @@ export function useTtsEngine(options: UseTtsEngineOptions) {
   );
 
   const downloadWav = useCallback(async (text: string) => {
+    if (!optionsRef.current.geminiEnabled || optionsRef.current.ttsEngine !== 'gemini-stream') {
+      setError('Для скачивания WAV включите Gemini и выберите Gemini TTS.');
+      return;
+    }
     const trimmed = text.trim();
     if (!trimmed) {
       setError('Введите текст для сохранения аудио.');
@@ -393,7 +398,7 @@ export function useTtsEngine(options: UseTtsEngineOptions) {
     try {
       const response = await fetch('/api/tts', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-VoxFlow-Cloud': '1' },
         body: JSON.stringify({
           text: trimmed,
           voiceName: optionsRef.current.geminiVoice,

@@ -21,6 +21,7 @@ namespace VoxFlowDesktop
         {
             bool silent = false;
             bool noLaunch = false;
+            bool extractOnly = false;
             string customDir = null;
 
             for (int i = 0; i < args.Length; i++)
@@ -30,6 +31,10 @@ namespace VoxFlowDesktop
                     string.Equals(arg, "/S", StringComparison.OrdinalIgnoreCase))
                 {
                     silent = true;
+                }
+                else if (string.Equals(arg, "--extract-only", StringComparison.OrdinalIgnoreCase))
+                {
+                    extractOnly = true;
                 }
                 else if (string.Equals(arg, "--no-launch", StringComparison.OrdinalIgnoreCase))
                 {
@@ -43,6 +48,20 @@ namespace VoxFlowDesktop
                 {
                     customDir = (args[++i] ?? string.Empty).Trim().Trim('"');
                 }
+            }
+
+            if (extractOnly)
+            {
+                try
+                {
+                    if (string.IsNullOrWhiteSpace(customDir)) return 2;
+                    string dir = VoxFlowCommon.NormalizePath(customDir);
+                    if (!IsSafeDirectory(dir) ||
+                        (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length != 0)) return 2;
+                    ExtractPayload(dir, null);
+                    return 0;
+                }
+                catch { return 1; }
             }
 
             string targetDir = string.IsNullOrEmpty(customDir)
@@ -150,67 +169,27 @@ namespace VoxFlowDesktop
             Action<int, string> reportProgress)
         {
             targetDir = VoxFlowCommon.NormalizePath(targetDir);
-            if (string.IsNullOrEmpty(targetDir))
+            if (!IsSafeDirectory(targetDir))
             {
-                throw new InvalidOperationException("Не указана папка установки.");
+                throw new InvalidOperationException("Выберите отдельную папку установки VoxFlow.");
             }
 
-            if (reportProgress != null) reportProgress(5, "Остановка предыдущей версии VoxFlow...");
-            VoxFlowCommon.TerminateProcessesInDir(targetDir);
-            Directory.CreateDirectory(targetDir);
-
-            string normRootWithSep = targetDir + Path.DirectorySeparatorChar;
-            using (Stream payloadStream = OpenEmbeddedResource(PayloadResourceName))
+            if (VoxFlowCommon.IsRegisteredInstallation(targetDir))
             {
-                if (payloadStream == null)
+                if (reportProgress != null) reportProgress(5, "Остановка предыдущей версии VoxFlow...");
+                VoxFlowCommon.TerminateProcessesInDir(targetDir);
+            }
+            else if (Directory.Exists(targetDir))
+            {
+                foreach (string entry in Directory.GetFileSystemEntries(targetDir))
                 {
-                    throw new InvalidOperationException("В установщике отсутствует пакет файлов VoxFlow.");
-                }
-
-                using (var archive = new ZipArchive(payloadStream, ZipArchiveMode.Read))
-                {
-                    int total = 0;
-                    foreach (ZipArchiveEntry entry in archive.Entries)
-                    {
-                        if (!string.IsNullOrEmpty(entry.Name)) total++;
-                    }
-                    if (total == 0) total = 1;
-
-                    int processed = 0;
-                    foreach (ZipArchiveEntry entry in archive.Entries)
-                    {
-                        if (string.IsNullOrEmpty(entry.Name)) continue;
-
-                        string relPath = entry.FullName.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-                        if (string.Equals(relPath, ".env", StringComparison.OrdinalIgnoreCase))
-                        {
-                            processed++;
-                            continue;
-                        }
-                        if (relPath.StartsWith("EdgeProfile" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(relPath, "EdgeProfile", StringComparison.OrdinalIgnoreCase))
-                        {
-                            processed++;
-                            continue;
-                        }
-
-                        string destPath = Path.GetFullPath(Path.Combine(targetDir, relPath));
-                        if (!destPath.StartsWith(normRootWithSep, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        ExtractEntryWithRetry(entry, destPath);
-                        processed++;
-
-                        if (reportProgress != null)
-                        {
-                            int pct = 10 + (processed * 72) / total;
-                            reportProgress(pct, "Распаковка: " + entry.Name);
-                        }
-                    }
+                    string name = Path.GetFileName(entry);
+                    if (name.Equals(".env", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("EdgeProfile", StringComparison.OrdinalIgnoreCase)) continue;
+                    throw new InvalidOperationException("Выберите пустую папку для новой установки VoxFlow.");
                 }
             }
+            ExtractPayload(targetDir, reportProgress);
 
             if (reportProgress != null) reportProgress(86, "Создание ярлыков в меню «Пуск» и на Рабочем столе...");
 
@@ -264,6 +243,78 @@ namespace VoxFlowDesktop
                 psi.WorkingDirectory = targetDir;
                 psi.UseShellExecute = true;
                 Process.Start(psi);
+            }
+        }
+
+        private static bool IsSafeDirectory(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !Path.IsPathRooted(path) ||
+                path.StartsWith(@"\\", StringComparison.Ordinal)) return false;
+            if (VoxFlowCommon.PathsEqual(path, Path.GetPathRoot(path))) return false;
+            for (var dir = new DirectoryInfo(path); dir != null; dir = dir.Parent)
+            {
+                if (VoxFlowCommon.HasReparsePoint(dir.FullName)) return false;
+            }
+            return true;
+        }
+
+        private static void ExtractPayload(string targetDir, Action<int, string> reportProgress)
+        {
+            Directory.CreateDirectory(targetDir);
+
+            string normRootWithSep = targetDir + Path.DirectorySeparatorChar;
+            using (Stream payloadStream = OpenEmbeddedResource(PayloadResourceName))
+            {
+                if (payloadStream == null)
+                {
+                    throw new InvalidOperationException("В установщике отсутствует пакет файлов VoxFlow.");
+                }
+
+                using (var archive = new ZipArchive(payloadStream, ZipArchiveMode.Read))
+                {
+                    int total = 0;
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        if (!string.IsNullOrEmpty(entry.Name)) total++;
+                    }
+                    if (total == 0) total = 1;
+
+                    int processed = 0;
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue;
+
+                        string relPath = entry.FullName.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+                        if (string.Equals(relPath, ".env", StringComparison.OrdinalIgnoreCase))
+                        {
+                            processed++;
+                            continue;
+                        }
+                        if (relPath.StartsWith("EdgeProfile" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(relPath, "EdgeProfile", StringComparison.OrdinalIgnoreCase))
+                        {
+                            processed++;
+                            continue;
+                        }
+
+                        string destPath = Path.GetFullPath(Path.Combine(targetDir, relPath));
+                        if (!destPath.StartsWith(normRootWithSep, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (!IsSafeDirectory(Path.GetDirectoryName(destPath)) || VoxFlowCommon.HasReparsePoint(destPath))
+                            throw new IOException("Путь установки перенаправлен на другую папку.");
+                        ExtractEntryWithRetry(entry, destPath);
+                        processed++;
+
+                        if (reportProgress != null)
+                        {
+                            int pct = 10 + (processed * 72) / total;
+                            reportProgress(pct, "Распаковка: " + entry.Name);
+                        }
+                    }
+                }
             }
         }
 

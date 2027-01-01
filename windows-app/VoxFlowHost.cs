@@ -25,6 +25,7 @@ namespace VoxFlowDesktop
         private const string UninstallRegistrySubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\VoxFlow";
 
         private static int _serverPort = DefaultServerPort;
+        private static readonly string BackendInstance = Guid.NewGuid().ToString("N");
         private static int _bridgePort = DefaultBridgePort;
 
         private const int WH_KEYBOARD_LL = 13;
@@ -90,6 +91,13 @@ namespace VoxFlowDesktop
         [STAThread]
         private static void Main(string[] args)
         {
+            if (args.Length == 3 && args[0] == "--finish-uninstall")
+            {
+                int parentId;
+                if (int.TryParse(args[1], out parentId)) FinishUninstall(parentId, args[2]);
+                return;
+            }
+
             if (HasArg(args, "--uninstall"))
             {
                 bool silent = HasArg(args, "--silent");
@@ -109,8 +117,23 @@ namespace VoxFlowDesktop
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
-                StartHttpBridge();
-                EnsureBackendRunning();
+                try
+                {
+                    _serverPort = ResolveServerPort();
+                    if (!EnsureBackendRunning())
+                    {
+                        Cleanup();
+                        return;
+                    }
+                    StartHttpBridge();
+                }
+                catch
+                {
+                    Cleanup();
+                    MessageBox.Show("Не удалось запустить локальные компоненты VoxFlow.", "VoxFlow",
+                        MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
 
                 _uiDispatcher = new Form();
                 _uiDispatcher.ShowInTaskbar = false;
@@ -119,12 +142,20 @@ namespace VoxFlowDesktop
                 _uiDispatcher.Opacity = 0;
                 IntPtr handle = _uiDispatcher.Handle;
 
-                InstallKeyboardHook();
-                SetupTrayIcon();
-                OpenOrFocusVoxFlowWindow();
-
                 Application.ApplicationExit += delegate { Cleanup(); };
-                Application.Run();
+                try
+                {
+                    InstallKeyboardHook();
+                    SetupTrayIcon();
+                    if (_hookId == IntPtr.Zero)
+                    {
+                        MessageBox.Show("Глобальная клавиша недоступна. Запись можно запустить в окне VoxFlow.",
+                            "VoxFlow", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    OpenOrFocusVoxFlowWindow();
+                    Application.Run();
+                }
+                finally { Cleanup(); }
             }
         }
 
@@ -166,18 +197,7 @@ namespace VoxFlowDesktop
 
         private static void SignalExistingOpen()
         {
-            int activeBridgePort = ReadActiveBridgePort();
-            try
-            {
-                var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/open", activeBridgePort));
-                req.Method = "GET";
-                req.Timeout = 1500;
-                using (var resp = req.GetResponse()) { }
-            }
-            catch
-            {
-                OpenOrFocusVoxFlowWindow();
-            }
+            VoxFlowCommon.TrySignalBridgePort(ReadActiveBridgePort(), "/open", 1500);
         }
 
         private static bool IsVoxFlowBackendHealthy(int port)
@@ -186,13 +206,17 @@ namespace VoxFlowDesktop
             {
                 var req = (HttpWebRequest)WebRequest.Create(string.Format("http://127.0.0.1:{0}/api/health", port));
                 req.Timeout = 800;
+                req.Proxy = null;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 {
                     if (resp.StatusCode != HttpStatusCode.OK) return false;
                     using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
                     {
                         string body = reader.ReadToEnd();
-                        return body.IndexOf("\"voxflow\"", StringComparison.OrdinalIgnoreCase) >= 0;
+                        var status = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(body);
+                        object id;
+                        return status != null && status.TryGetValue("instance", out id) &&
+                            string.Equals(id as string, BackendInstance, StringComparison.Ordinal);
                     }
                 }
             }
@@ -233,47 +257,17 @@ namespace VoxFlowDesktop
             return port;
         }
 
-        private static bool ResolveServerPort(out bool alreadyRunning)
+        private static int ResolveServerPort()
         {
-            alreadyRunning = false;
-            if (IsVoxFlowBackendHealthy(DefaultServerPort))
+            for (int port = DefaultServerPort; port <= DefaultServerPort + 15; port++)
             {
-                _serverPort = DefaultServerPort;
-                alreadyRunning = true;
-                return true;
+                if (IsTcpPortFree(port)) return port;
             }
-
-            if (IsTcpPortFree(DefaultServerPort))
-            {
-                _serverPort = DefaultServerPort;
-                return true;
-            }
-
-            for (int p = DefaultServerPort + 1; p <= DefaultServerPort + 15; p++)
-            {
-                if (IsVoxFlowBackendHealthy(p))
-                {
-                    _serverPort = p;
-                    alreadyRunning = true;
-                    return true;
-                }
-                if (IsTcpPortFree(p))
-                {
-                    _serverPort = p;
-                    return true;
-                }
-            }
-
-            _serverPort = FindFreeEphemeralPort();
-            return true;
+            return FindFreeEphemeralPort();
         }
 
-        private static void EnsureBackendRunning()
+        private static bool EnsureBackendRunning()
         {
-            bool alreadyRunning;
-            ResolveServerPort(out alreadyRunning);
-            if (alreadyRunning) return;
-
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             string nodeExe = Path.Combine(baseDir, @"runtime\node.exe");
             if (!File.Exists(nodeExe))
@@ -282,7 +276,6 @@ namespace VoxFlowDesktop
             }
             string serverScript = Path.Combine(baseDir, @"backend\server.cjs");
             string distDir = Path.Combine(baseDir, "app-dist");
-            string envFile = Path.Combine(baseDir, ".env");
 
             if (!File.Exists(nodeExe) || !File.Exists(serverScript))
             {
@@ -292,7 +285,7 @@ namespace VoxFlowDesktop
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
-                return;
+                return false;
             }
 
             var psi = new ProcessStartInfo();
@@ -312,35 +305,19 @@ namespace VoxFlowDesktop
                 psi.EnvironmentVariables["VOXFLOW_DIST_DIR"] = distDir;
             }
 
-            if (File.Exists(envFile))
-            {
-                foreach (string rawLine in File.ReadAllLines(envFile, Encoding.UTF8))
-                {
-                    string line = rawLine.Trim();
-                    if (line.Length == 0 || line.StartsWith("#")) continue;
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string key = line.Substring(0, eq).Trim();
-                    string val = line.Substring(eq + 1).Trim();
-                    if ((val.StartsWith("\"") && val.EndsWith("\"")) || (val.StartsWith("'") && val.EndsWith("'")))
-                    {
-                        if (val.Length >= 2) val = val.Substring(1, val.Length - 2);
-                    }
-                    if (key.Length > 0 && val.Length > 0 && val != "MY_GEMINI_API_KEY")
-                    {
-                        psi.EnvironmentVariables[key] = val;
-                    }
-                }
-            }
-
+            psi.EnvironmentVariables["VOXFLOW_INSTANCE"] = BackendInstance;
             _serverProcess = Process.Start(psi);
 
             for (int i = 0; i < 45; i++)
             {
-                if (_serverProcess != null && _serverProcess.HasExited) break;
-                if (IsVoxFlowBackendHealthy(_serverPort)) break;
+                if (_serverProcess == null || _serverProcess.HasExited) break;
+                if (IsVoxFlowBackendHealthy(_serverPort)) return true;
                 Thread.Sleep(150);
             }
+
+            MessageBox.Show("Локальный сервер VoxFlow не ответил. Перезапустите приложение или переустановите его.",
+                "VoxFlow", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
         }
 
         private static string FindEdgeOrChrome()
@@ -416,7 +393,14 @@ namespace VoxFlowDesktop
 
         private static string GetEdgeProfileDir()
         {
-            string profileDir = Path.Combine(
+            string profileDir = Environment.GetEnvironmentVariable("VOXFLOW_PROFILE_DIR");
+            if (!string.IsNullOrWhiteSpace(profileDir))
+            {
+                profileDir = Path.GetFullPath(profileDir);
+                Directory.CreateDirectory(profileDir);
+                return profileDir;
+            }
+            profileDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 @"VoxFlow\EdgeProfile"
             );
@@ -501,6 +485,11 @@ namespace VoxFlowDesktop
 
         private static void EnqueueBridgeEvent(string ev)
         {
+            string payload = _json.Serialize(new
+            {
+                action = ev,
+                target = ev == "toggle" ? GetForegroundWindow().ToInt64().ToString() : null
+            });
             bool deliveredToSse = false;
             int activeClients = 0;
 
@@ -517,7 +506,8 @@ namespace VoxFlowDesktop
                     activeClients++;
                     lock (c.SyncRoot)
                     {
-                        c.Queue.Enqueue(ev);
+                        if (c.Queue.Count >= 8) c.Queue.Dequeue();
+                        c.Queue.Enqueue(payload);
                     }
                     try
                     {
@@ -538,7 +528,7 @@ namespace VoxFlowDesktop
                     string discarded;
                     if (!_events.TryDequeue(out discarded)) break;
                 }
-                _events.Enqueue(ev);
+                _events.Enqueue(payload);
             }
 
             // If user closed the app window completely and presses Ctrl + Win, relaunch VoxFlow so the hotkey works
@@ -608,16 +598,17 @@ namespace VoxFlowDesktop
             SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
         }
 
-        private static bool PasteIntoActiveWindow(string pasteText)
+        private static bool PasteIntoActiveWindow(string pasteText, IntPtr target)
         {
             if (string.IsNullOrEmpty(pasteText)) return false;
 
-            if (IsVoxFlowBrowserWindow(GetForegroundWindow()))
+            if (target == IntPtr.Zero || GetForegroundWindow() != target || IsVoxFlowBrowserWindow(target))
             {
                 return false;
             }
 
             WaitModifiersReleased(320);
+            if (GetForegroundWindow() != target) return false;
 
             bool copied = false;
             if (_uiDispatcher != null && _uiDispatcher.IsHandleCreated)
@@ -643,6 +634,7 @@ namespace VoxFlowDesktop
             if (!copied) return false;
 
             Thread.Sleep(65);
+            if (GetForegroundWindow() != target) return false;
 
             INPUT[] inputs = new INPUT[4];
             inputs[0] = MakeKeyInput((ushort)VK_LCONTROL, false);
@@ -651,7 +643,7 @@ namespace VoxFlowDesktop
             inputs[3] = MakeKeyInput((ushort)VK_LCONTROL, true);
             uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
 
-            if (_uiDispatcher != null && _uiDispatcher.IsHandleCreated)
+            if (sent == (uint)inputs.Length && _uiDispatcher != null && _uiDispatcher.IsHandleCreated)
             {
                 _uiDispatcher.BeginInvoke((MethodInvoker)delegate
                 {
@@ -928,7 +920,7 @@ namespace VoxFlowDesktop
                 string pending;
                 while (_events.TryDequeue(out pending))
                 {
-                    byte[] initBytes = Encoding.UTF8.GetBytes("data: {\"action\":\"" + pending + "\"}\n\n");
+                    byte[] initBytes = Encoding.UTF8.GetBytes("data: " + pending + "\n\n");
                     resp.OutputStream.Write(initBytes, 0, initBytes.Length);
                 }
                 resp.OutputStream.Flush();
@@ -952,7 +944,7 @@ namespace VoxFlowDesktop
                         }
                         if (nextEv == null) break;
 
-                        byte[] evBytes = Encoding.UTF8.GetBytes("data: {\"action\":\"" + nextEv + "\"}\n\n");
+                        byte[] evBytes = Encoding.UTF8.GetBytes("data: " + nextEv + "\n\n");
                         resp.OutputStream.Write(evBytes, 0, evBytes.Length);
                         sentAny = true;
                     }
@@ -995,10 +987,30 @@ namespace VoxFlowDesktop
             {
                 var req = ctx.Request;
                 var resp = ctx.Response;
-                resp.Headers.Add("Access-Control-Allow-Origin", "*");
-                resp.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-                resp.Headers.Add("Access-Control-Allow-Headers", "Content-Type");
-                resp.Headers.Add("Access-Control-Allow-Private-Network", "true");
+                string path = req.Url.AbsolutePath;
+                string origin = req.Headers["Origin"];
+                string expectedOrigin = string.Format("http://127.0.0.1:{0}", _serverPort);
+                bool nativeCommand = path == "/open" || path == "/quit";
+                bool browserRequest = string.Equals(origin, expectedOrigin, StringComparison.Ordinal);
+                bool nativeRequest = origin == null && req.Headers["X-VoxFlow-Native"] == "1" &&
+                    req.HttpMethod == "POST";
+                resp.Headers.Add("Cache-Control", "no-store");
+
+                if (nativeCommand ? !nativeRequest : !browserRequest)
+                {
+                    resp.StatusCode = 403;
+                    resp.Close();
+                    return;
+                }
+
+                if (browserRequest)
+                {
+                    resp.Headers.Add("Access-Control-Allow-Origin", expectedOrigin);
+                    resp.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+                    resp.Headers.Add("Access-Control-Allow-Headers", "Content-Type");
+                    resp.Headers.Add("Access-Control-Allow-Private-Network", "true");
+                    resp.Headers.Add("Vary", "Origin");
+                }
 
                 if (req.HttpMethod == "OPTIONS")
                 {
@@ -1007,7 +1019,23 @@ namespace VoxFlowDesktop
                     return;
                 }
 
-                string path = req.Url != null ? req.Url.AbsolutePath : "/";
+                bool readOnly = path == "/events" || path == "/events-stream";
+                if (req.HttpMethod != (readOnly ? "GET" : "POST"))
+                {
+                    resp.StatusCode = 405;
+                    resp.Close();
+                    return;
+                }
+
+                if ((path == "/paste" || path == "/status") &&
+                    (req.ContentType != "application/json" || req.ContentLength64 < 0 ||
+                     req.ContentLength64 > 256 * 1024))
+                {
+                    resp.StatusCode = 400;
+                    resp.Close();
+                    return;
+                }
+
                 if (path == "/events-stream")
                 {
                     HandleSseStream(ctx);
@@ -1022,7 +1050,7 @@ namespace VoxFlowDesktop
                     string ev;
                     if (_events.TryDequeue(out ev))
                     {
-                        outJson = "{\"action\":\"" + ev + "\"}";
+                        outJson = ev;
                     }
                     else
                     {
@@ -1087,11 +1115,14 @@ namespace VoxFlowDesktop
                     string body = ReadBodyUtf8(req);
                     var dict = _json.Deserialize<Dictionary<string, object>>(body);
                     object rawText;
+                    long target;
+                    object targetValue;
                     bool pasted = false;
-                    if (dict != null && dict.TryGetValue("text", out rawText) && rawText != null)
+                    if (dict != null && dict.TryGetValue("text", out rawText) && rawText is string &&
+                        dict.TryGetValue("target", out targetValue) && long.TryParse(targetValue as string, out target))
                     {
                         string pasteText = rawText.ToString();
-                        pasted = PasteIntoActiveWindow(pasteText);
+                        pasted = PasteIntoActiveWindow(pasteText, new IntPtr(target));
                     }
                     outJson = pasted ? "{\"pasted\":true}" : "{\"pasted\":false}";
                 }
@@ -1102,6 +1133,13 @@ namespace VoxFlowDesktop
                     {
                         _uiDispatcher.BeginInvoke((MethodInvoker)delegate { Application.Exit(); });
                     }
+                }
+
+                else
+                {
+                    resp.StatusCode = 404;
+                    resp.Close();
+                    return;
                 }
 
                 byte[] bytes = Encoding.UTF8.GetBytes(outJson);
@@ -1181,7 +1219,9 @@ namespace VoxFlowDesktop
                 bool winKey = (vkCode == VK_LWIN || vkCode == VK_RWIN);
                 bool ctrlKey = (vkCode == VK_LCONTROL || vkCode == VK_RCONTROL || vkCode == VK_CONTROL);
 
-                if (isDown && ((winKey && ctrlDown) || (ctrlKey && winDown)))
+                bool extraModifiers = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                    (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (isDown && !extraModifiers && ((winKey && ctrlDown) || (ctrlKey && winDown)))
                 {
                     if (!_chordActive)
                     {
@@ -1302,10 +1342,16 @@ namespace VoxFlowDesktop
         {
             string baseDir = VoxFlowCommon.NormalizePath(AppDomain.CurrentDomain.BaseDirectory);
 
+            if (!VoxFlowCommon.IsRegisteredInstallation(baseDir))
+            {
+                if (!silent) MessageBox.Show("Эта копия VoxFlow не зарегистрирована в Windows.", "VoxFlow");
+                return;
+            }
             if (!silent)
             {
                 DialogResult confirm = MessageBox.Show(
-                    "Удалить VoxFlow и все его компоненты из папки:\n" + baseDir + "?",
+                    "Удалить программные файлы VoxFlow из папки:\n" + baseDir +
+                    "?\nНастройки и личные данные сохранятся.",
                     "Удаление VoxFlow",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question
@@ -1354,43 +1400,72 @@ namespace VoxFlowDesktop
 
             try
             {
-                using (RegistryKey regKey = Registry.CurrentUser.OpenSubKey(VoxFlowCommon.UninstallRegistrySubKey))
-                {
-                    if (regKey != null)
-                    {
-                        object loc = regKey.GetValue("InstallLocation");
-                        string regDir = loc != null ? loc.ToString() : string.Empty;
-                        if (string.IsNullOrEmpty(regDir) || VoxFlowCommon.PathsEqual(regDir, baseDir))
-                        {
-                            Registry.CurrentUser.DeleteSubKeyTree(VoxFlowCommon.UninstallRegistrySubKey, false);
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            try
-            {
-                var psi = new ProcessStartInfo();
-                psi.FileName = "cmd.exe";
-                psi.Arguments = string.Format("/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{0}\"", baseDir);
+                string helper = Path.Combine(Path.GetTempPath(), "VoxFlow-remove-" + Guid.NewGuid().ToString("N") + ".exe");
+                File.Copy(Application.ExecutablePath, helper);
+                var psi = new ProcessStartInfo(helper);
+                psi.Arguments = "--finish-uninstall " + Process.GetCurrentProcess().Id + " \"" + baseDir + "\"";
                 psi.WorkingDirectory = Path.GetTempPath();
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 Process.Start(psi);
             }
-            catch { }
-
-            if (!silent)
+            catch
             {
-                MessageBox.Show(
-                    "Приложение VoxFlow успешно удалено.",
-                    "Удаление VoxFlow",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information
-                );
+                if (!silent) MessageBox.Show("Не удалось запустить удаление VoxFlow.", "VoxFlow");
             }
+        }
+
+        private static void FinishUninstall(int parentId, string path)
+        {
+            string baseDir = VoxFlowCommon.NormalizePath(path);
+            if (!VoxFlowCommon.IsRegisteredInstallation(baseDir) || !Directory.Exists(baseDir) ||
+                VoxFlowCommon.HasReparsePoint(baseDir)) return;
+            try
+            {
+                using (Process parent = Process.GetProcessById(parentId))
+                {
+                    if (!parent.WaitForExit(10000)) return;
+                }
+            }
+            catch (ArgumentException) { }
+
+            try
+            {
+                string[] files = { "VoxFlow.exe", "bridge-port.txt", "icon.ico", "icon.png",
+                    "LICENSE", ".env.example", @"runtime\node.exe", @"runtime\LICENSE",
+                    @"backend\server.cjs", @"app-dist\index.html", @"app-dist\icon.png" };
+                foreach (string file in files) DeleteProgramFile(baseDir, file);
+                string assets = Path.Combine(baseDir, @"app-dist\assets");
+                if (Directory.Exists(assets) && !VoxFlowCommon.HasReparsePoint(assets) &&
+                    !VoxFlowCommon.HasReparsePoint(Path.GetDirectoryName(assets)))
+                {
+                    foreach (string file in Directory.GetFiles(assets, "index-*"))
+                    {
+                        if (System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(file),
+                            @"^index-[A-Za-z0-9_-]+\.(js|css)$")) File.Delete(file);
+                    }
+                }
+                foreach (string name in new[] { @"app-dist\assets", "app-dist", "runtime", "backend", "" })
+                {
+                    string dir = Path.Combine(baseDir, name);
+                    if (Directory.Exists(dir) && !VoxFlowCommon.HasReparsePoint(dir) &&
+                        !VoxFlowCommon.HasReparsePoint(Path.GetDirectoryName(dir)) &&
+                        Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir, false);
+                }
+                Registry.CurrentUser.DeleteSubKeyTree(VoxFlowCommon.UninstallRegistrySubKey, false);
+            }
+            catch
+            {
+                MessageBox.Show("Некоторые файлы VoxFlow не удалось удалить. Закройте приложение и повторите.",
+                    "VoxFlow", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private static void DeleteProgramFile(string baseDir, string file)
+        {
+            string target = Path.Combine(baseDir, file);
+            if (!VoxFlowCommon.HasReparsePoint(Path.GetDirectoryName(target))) File.Delete(target);
         }
 
         [StructLayout(LayoutKind.Sequential)]
